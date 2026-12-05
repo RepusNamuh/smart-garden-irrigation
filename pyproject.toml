@@ -1,0 +1,19 @@
+[project]
+name = "garden-irrigation-systems-project"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Repus", email = "congle310610@gmail.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "django>=6.1.4",
+]
+
+[project.scripts]
+garden-irrigation-systems-project = "garden_irrigation_systems_project:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

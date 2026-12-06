@@ -1,4 +1,3 @@
-import django as dj
 import uuid
 from django.db import models
 
@@ -6,6 +5,7 @@ class Zone(models.Model):
 	name = models.CharField(max_length=100)
 	node_id = models.IntegerField(max_length=50, unique=True)
 	serial_number = models.CharField(max_length=100, unique=True)
+	ip_addr = models.GenericIPAddressField(protocol='IPv4', null=True, unique=True)
 	enabled = models.BooleanField(default=True)
 	config_version = models.PositiveIntegerField(default=1)
 	applied_version = models.PositiveIntegerField(default=0)

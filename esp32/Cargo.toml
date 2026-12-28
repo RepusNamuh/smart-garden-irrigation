@@ -24,9 +24,12 @@ esp-idf-svc = { version = "0.54", features = ["critical-section", "embassy-time-
 embassy-time = { version = "0.5", features = ["generic-queue-8"] }
 embedded-svc = "0.29.0"
 anyhow = "1.0.105"
+dotenvy = "0.15.7"
+xxhash-rust = {version = "0.8", features = ["xxh3"]}
 
 [build-dependencies]
 embuild = "0.33.7"
+dotenvy = "0.15.7"
 
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/mdns", version = "1.8.2" }

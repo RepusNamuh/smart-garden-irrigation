@@ -19,9 +19,7 @@ use esp_idf_svc::{
 
 use log::info;
 use anyhow;
-
-const SSID: &str = env!("SSID");
-const PASSWORD: &str = env!("PASSWORD");
+use dotenvy::dotenv;
 
 pub fn set_up(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: &EspDefaultNvsPartition) -> anyhow::Result<BlockingWifi<EspWifi<'static>>> {
     let wifi = configure_wifi(hostname, sys_loop, nvs)?;
@@ -50,11 +48,15 @@ fn configure_wifi(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: &EspDefaul
         EspNetif::new(NetifStack::Ap)?,
     )?;
 
+    dotenv().ok();
+    let ssid = env!("SSID");
+    let pwrd = env!("PASSWORD");
+
     let wifi_configuration = WifiConfig::Client(Cliconfig {
-        ssid: SSID.try_into().unwrap(),
+        ssid: ssid.try_into().unwrap(),
         bssid: None,
         auth_method: AuthMethod::WPAWPA2Personal,
-        password: PASSWORD.try_into().unwrap(),
+        password: pwrd.try_into().unwrap(),
         channel: None,
         ..Default::default()
     });

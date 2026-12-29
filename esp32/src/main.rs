@@ -74,7 +74,6 @@ fn main() -> anyhow::Result<()> {
 
     let (mut client, rx) = handler::mqtt_create(&url, &id)?;
     let commands = format!("/esp32/{id}/+");
-    let state = format!("/pi/{id}/state");
     let advertise_topic = format!("/new/{id}");
 
     loop {  
@@ -82,18 +81,16 @@ fn main() -> anyhow::Result<()> {
             Ok(handler::Msg::Connected) => {
                 client.subscribe(&commands, QoS::AtLeastOnce)?;
                 client.publish(&advertise_topic, QoS::AtLeastOnce, false, id.as_bytes())?;
-                client.publish(&state, QoS::AtLeastOnce, false, b"WAIT")?;
+                handler::send_wait_state(&mut client, &id);
                 info!("Connected to MQTT broker at {url}, subscribed to {commands}");
             }
             Ok(handler::Msg::Disconnected) => {
                 info!("Disconnected from MQTT broker");
             }
-            Ok(handler::Msg::Received { topic, payload }) => match topic.rsplit('/').next(){
-                Some("time") => info!("Received time update, No impl yet"),
-                Some("settings") => info!("Received settings update, No impl yet"),
-                Some("command") => info!("Command received: {:?}", String::from_utf8_lossy(&payload)),
-                _ => warn!("Received message on unknown topic: {}", topic),
-            }
+            Ok(handler::Msg::Received { topic, payload }) => {
+                handler::handle_mqtt_message(&mut client, &id, &topic, payload)
+            },
+
             Err(RecvTimeoutError::Timeout) => {
                 // Periodic work: check watering timers, decide whether to sleep.
             }

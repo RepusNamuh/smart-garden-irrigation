@@ -16,6 +16,8 @@ This module will handle the watering logic for the irrigation system.
 pub struct Setting {
 	duration: u32,
 	number_of_drippers: u32,
+	// Given by the PI database
+	event_id: u32,
 }
 
 /// A struct to hold all the settings for a zone in the irrigation system.

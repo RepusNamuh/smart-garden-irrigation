@@ -1,0 +1,9 @@
+Irrigation Zone Constraint and Requirement.
+
+Each Zone have multiple settings, where settings is describe by an event-id, 
+the time of activity, the days it will applied on.
+
+A Zone have a name, an ID whether it is enabled, last_seen and its' battery percentage.
+
+
+

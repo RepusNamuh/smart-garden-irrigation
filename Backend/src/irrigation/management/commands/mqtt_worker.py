@@ -43,23 +43,27 @@ def handle_message(client: mqtt.Client, msg: mqtt.MQTTMessage) -> None:
     _, device_id, kind = parts
 
     # A retained status is old news: never act on it
-    if kind == "status" and msg.retain:
+    if kind == "state" and msg.retain:
         return
 
     data = json.loads(msg.payload)
     zone = services.seen(device_id, data.get("battery_v"))
 
     if kind == "settings":
+        version = data.get("version")
+        if version is None:
+            log.warning("Settings message without version: %s", data)
+            return
         services.ack_settings(zone, data["version"])
         return
-    if kind != "status":
+    if kind != "state":
         return
     status = data["status"]
     if status == "in-progress":
         services.report_in_progress(zone, data.get("run_id"))
     elif status == "sleeping":
         services.report_idle(zone)
-    elif status in ("waiting", "done"):
+    elif status in ("WAIT", "done"):
         if status == "done":
             services.report_done(zone, data.get("run_id"))
         else:
@@ -96,7 +100,7 @@ class Command(BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="pi-backend")
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="pi-backend", clean_session=False)
         client.username_pw_set(os.environ["MQTT_USERNAME"], os.environ["MQTT_PASSWORD"])
         client.on_connect = on_connect
         client.on_message = on_message
@@ -114,9 +118,11 @@ class Command(BaseCommand):
                     services.expire_runs()
                     if client.is_connected():
                         for zone in Zone.objects.all():
-                            sync_settings(client, zone)
-                except Exception:
+                            continue
+                            # sync_settings(client, zone)
+                except Exception as e:
                     log.exception("Housekeeping failed")
+                    log.error("Housekeeping failed: %s", e)
         except KeyboardInterrupt:
             pass
         finally:

@@ -1,0 +1,18 @@
+31/12/2026
+	An issues came up. Because the current architecture relies on PI for time-keeping. And having the PI tells the esp32 how long to sleep.
+	ESP32 doesn't have it owns times. Suppose an settings update came, which currently implied all schedules will be replace with the new ones,
+	requiring us to potentially re-calculate the next watering cycle.
+
+	But the problem is that if there are no previous watering cycle, and we don't have time, we need the PI to tell us either, current time
+	with some deviation of seconds (acceptable) or tell us directly what is the next cycle.
+
+	Both of which seem mote since PI which always need to tell the ESP32 how long to sleep anyway and that require the PI to search through the database
+	for the next schedule base on current time in the first place. Which is an increasing reliant on the PI.
+
+	Now, we are already reliant on the PI since we require it to orchestrate and manage when a zone is water so that it is sequential to manage the pressure and volume
+	even with pressure regulated drippers.
+
+	So, a potential solution instead is to have the PI give time to a central topic and have the ESP32 pull on it instead. This will keep the time between all
+	device the same with the allowance of +- 1 secs delay or diff from real time.
+
+	Which actually sounds pretty good. So a proposed flow would be wake -> time update/sync -> check for job -> sleep for min()

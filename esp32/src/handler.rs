@@ -81,20 +81,6 @@ pub fn mqtt_create(url: &str, client_id: &str) -> anyhow::Result<(EspMqttClient<
 	Ok((mqtt_client, rx))
 }
 
-pub fn handle_mqtt_message(
-	client: &mut EspMqttClient,
-	id_self: &str,
-	topic: &str,
-	payload: Vec<u8>,
-) {
-	let topic = topic.rsplit('/').next();
-	match topic {
-		Some("cmd") => handle_cmd(client, id_self, payload),
-		Some("settings") => handle_settings(client, id_self, payload),
-		_ => warn!("Received message on unknown topic: {}", topic.unwrap_or("")),
-	}
-}
-
 pub fn to_pi_topic(id_self: &str, topic_type: &str) -> String {
 	format!("/pi/{id_self}/{topic_type}")
 }
@@ -108,18 +94,12 @@ pub fn send_wait_state(client: &mut EspMqttClient, id_self: &str) {
 	).unwrap();
 }
 
-fn handle_cmd(client: &mut EspMqttClient, id_self: &str, payload: Vec<u8>) {
+pub fn handle_cmd(client: &mut EspMqttClient, id_self: &str, payload: Vec<u8>) {
 	let cmd = String::from_utf8_lossy(&payload);
 	info!("Received command: {}", cmd);
 	let message = r#"{"status":"CMD"}"#;
 	let _ = client.publish(&to_pi_topic(id_self, "state"), QoS::AtLeastOnce, false, message.as_bytes()).unwrap();
 }
 
-fn handle_settings(client: &mut EspMqttClient, id_self: &str, payload: Vec<u8>) {
-	let settings = String::from_utf8_lossy(&payload);
-	info!("Received settings: {}", settings);
-	let message = r#"{"version": "1.0"}"#;
-	let _ = client.publish(&to_pi_topic(id_self, "settings"), QoS::AtLeastOnce, false, message.as_bytes()).unwrap();
-}
 
 

@@ -2,9 +2,14 @@
 This module will handle the watering logic for the irrigation system.
 */
 
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use super::sys_time;
+use log::*;
+
 // use std::time::{Duration, Instant};
 // use esp_idf_svc::hal::gpio::{PinDriver, Pull};
-#[derive(PartialEq, Eq, Ord, PartialOrd, Debug, Clone, Copy)]
+#[derive(PartialEq, Eq, Ord, PartialOrd, Debug, Clone, Copy, Serialize, Deserialize)]
 /// The current Setting is very simple with only duration for watering require.
 /// 
 /// The reason is because we use a pressure regulated dripper. Currently at 7.8 Litres per hour.
@@ -14,10 +19,35 @@ This module will handle the watering logic for the irrigation system.
 /// Also, we will running zones sequentially, so volume from the taps will not be fight between zones.
 /// and pressure will be maintained during watering.
 pub struct Schedule {
-	start_time: u32,
+	start_time: u64,
+	waiting_time: u32,
 	duration: u32,
-	// Bitmask for days of the week. Mon = 1... Sun = 64.
+	// Bitmask for days of the week. Sun = 1, Mon = 2, ..., Sat = 64.
 	day_mask: u8,
+}
+
+#[derive(Deserialize, Debug)]
+struct SchedulePayload {
+	start: u64,
+	days: u8,
+	duration_s: u32,
+}
+
+#[derive(Deserialize, Debug)]
+struct Payload {
+	max_run_s: u32,
+	schedules: Vec<SchedulePayload>,
+}
+
+impl Into<Schedule> for SchedulePayload {
+	fn into(self) -> Schedule {
+		Schedule {
+			start_time: self.start,
+			waiting_time: 0,
+			duration: self.duration_s,
+			day_mask: self.days,
+		}
+	}
 }
 
 /// A struct to hold all the settings for a zone in the irrigation system.
@@ -25,55 +55,52 @@ pub struct Schedule {
 /// the time will start at 000000 and will be incremented by 1 seconds for each entry.
 pub struct Timer {
 	schedules: Vec<Schedule>,
-	// The last time the zone was watered.
-	// First number is the time in seconds, the second number is the bimask for the day of the week.
-	last_watered: Option<(u32, u8)>,
+	max_duration: Option<u32>,
 }
 
-const OVERLAP_TIME_FRAME: u32 = 3 * 60 * 60;
-const THREE_O_CLOCK: u32 = 3 * 60 * 60;
+const SECONDS_PER_DAY: u32 = 24 * 60 * 60;
 
 impl Timer {
-	pub fn _new() -> Self {
+	pub fn new() -> Self {
 		Self {
 			schedules: Vec::new(),
-			last_watered: None,
+			max_duration: None,
 		}
 	}
 
-	// Watering is overlapped if new set time is within the duration of an existing setting.
-	// We want setting to be within 3 hours of each others.
-	fn _overlapped(&self, schedule: Schedule) -> bool {
-		false
+	/// Update the timer with new schedules and maximum duration.
+	pub fn renew_schedules(&mut self, payload: Vec<u8>) -> anyhow::Result<()> {
+		let settings: Payload = serde_json::from_slice(&payload)?;
+		let max_duration = settings.max_run_s;
+		let mut schedules: Vec<Schedule> = settings.schedules.into_iter().map(|s| s.into()).collect();
+
+		self.max_duration = Some(max_duration);
+		schedules.sort_by(|a, b| a.start_time.cmp(&b.start_time));
+		self.schedules = schedules;
+		info!("Updated watering schedules: {:?}", self.schedules);
+		Ok(())
 	}
-
-	pub fn _add_schedule(&mut self, schedule: Schedule) -> bool {
-		if self._overlapped(schedule) {
-			return false;
-		}
-		let (idx, exist) = self._insert_position(schedule.start_time);
-		self._insert_schedule(idx, exist, schedule);
-		true
-	}
-
-	// Very small number of settings so linear is fine. There wouldn't even be 10 settings for any zone.
-	fn _insert_position(&self, time: u32) -> (Option<usize>, bool) {
-		(None, false)
-	}
-
-	/// Insert a new setting into the timer.
-	fn _insert_schedule(&mut self, idx: Option<usize>, exist: bool, schedule: Schedule) {
-		
-
-	}
-
-	/// Call when a it is time to water the zone.
-	pub fn _run() {}
 
 	/// Get the current time in seconds and check for next watering time.
 	/// The difference is the time to wait before next cycle of watering.
 	pub fn _time_till_next_watering(&self) -> Option<u32> {
+		let t = sys_time::local_time();
+		let now = (t.tm_hour *3600 + t.tm_min * 60 + t.tm_sec) as u32;
+		let today = t.tm_wday as u32;
+		
+		(0..=7).find_map(|days_ahead| {
+			let day_bit = 1u8 << today;
 
+			self.schedules
+				.iter()
+				.filter(|s| s.day_mask & day_bit != 0)
+				.find(|s| days_ahead > 0 || s.start_time as u32 > now)
+				.map(|s| {
+					let time = days_ahead * SECONDS_PER_DAY + s.start_time as u32 - now;
+					info!("Next watering in {} seconds, schedule: {:?}", time, s);
+					(time, *s)
+				})
+		});
 		None
 	}
 }

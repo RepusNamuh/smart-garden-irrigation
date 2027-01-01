@@ -8,12 +8,14 @@
  * 2. NVS. Restore the saved schedules.
  * 3. MQTT, whenever Wi-Fi works. Tell the Pi what we are waiting for:
  *    "scheduled run" if a schedule is close, otherwise "any".
- * 4. Do what the Pi says (wait, run, stop, sleep), see handler.rs.
+ * 4. Do what the Pi says (wait, run, stop, cancel, sleep), see handler.rs.
+ *    On first boot, stay awake until it says "done" and a while after (needs Wi-Fi).
  *    Without the Pi, water at start_time + the wait it last made us do.
+ *    Connected but unanswered for a minute counts as without.
  * 5. Deep sleep:
- *      - job known            -> until just before it, capped (shorter cap if offline)
- *      - no job               -> RETRY_SLEEP_S
- *      - network AND NVS fail -> LONG_SLEEP_S
+ *      - job known            -> until just before it, at most MAX_SLEEP_S
+ *      - no schedules         -> MAX_SLEEP_S
+ *      - clock never set      -> RETRY_SLEEP_S if connected, MAX_SLEEP_S if not
  */
 mod handler;
 mod mqtt;
@@ -36,6 +38,7 @@ use anyhow;
 use log::*;
 use xxhash_rust::xxh3;
 
+/// The chip's factory Wi-Fi MAC address, which gives every node its own name and ID.
 fn read_mac() -> anyhow::Result<[u8; 6]> {
     let mut mac: [u8; 6] = [0; 6];
     let result = unsafe { esp_read_mac(mac.as_mut_ptr() as *mut u8, esp_mac_type_t_ESP_MAC_WIFI_STA) };
@@ -45,6 +48,9 @@ fn read_mac() -> anyhow::Result<[u8; 6]> {
     Ok(mac)
 }
 
+/// Entry point of every boot, wakes from deep sleep included. Closes the valve, works out
+/// who we are, runs one wake and goes back to deep sleep. It must never return, or the
+/// chip stays awake.
 fn main() {
     // It is necessary to call this function once. Otherwise, some patches to the runtime
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
@@ -68,6 +74,8 @@ fn main() {
     deep_sleep(sleep_for);
 }
 
+/// One wake: brings up Wi-Fi, the clock and storage, then lets the session do the
+/// watering work. Returns how long to deep sleep.
 fn run(hostname: &str, id: &str) -> Duration {
     let sys_loop = EspSystemEventLoop::take().expect("Failed to take system event loop");
     let nvs_partition = EspDefaultNvsPartition::take()
@@ -75,10 +83,14 @@ fn run(hostname: &str, id: &str) -> Duration {
         .ok();
 
     // 1. Wi-Fi, then time.
-    let wifi = wifi::set_up(hostname, &sys_loop, nvs_partition.as_ref())
-        .inspect_err(|e| warn!("Wifi unavailable: {e:?}"))
-        .ok();
-    if wifi.is_some() {
+    let (wifi, online) = match wifi::set_up(hostname, &sys_loop, nvs_partition.as_ref()) {
+        Ok((wifi, online)) => (Some(wifi), online),
+        Err(e) => {
+            warn!("No Wifi driver: {e:?}");
+            (None, false)
+        }
+    };
+    if online {
         update_time();
     }
 
@@ -86,16 +98,19 @@ fn run(hostname: &str, id: &str) -> Duration {
     let nvs = nvs_partition.as_ref().and_then(|p| connect_to_nvs(p, "settings"));
 
     // 3 to 5. MQTT, messages and watering, until there is nothing left to do.
-    handler::Session::new(hostname, id, wifi, nvs).run()
+    handler::Session::new(hostname, id, wifi, online, nvs).run()
 }
 
+/// Opens a namespace in flash storage. None if that fails: we carry on, but remember
+/// nothing through a power cut.
 fn connect_to_nvs(partition: &EspDefaultNvsPartition, name: &str) -> Option<EspNvs<NvsDefault>> {
     EspNvs::new(partition.clone(), name, true)
         .inspect_err(|e| warn!("Failed to open NVS namespace '{name}': {e:?}"))
         .ok()
 }
 
-/// Wi-Fi must be stopped first.
+/// Pauses the chip for `duration`, then carries on from here with RAM kept. Used during
+/// runs and short waits. Wi-Fi must be stopped first.
 pub fn light_sleep(duration: Duration) {
     info!("Entering light sleep for {} seconds", duration.as_secs());
     let slept = esp!(unsafe { esp_sleep_enable_timer_wakeup(duration.as_micros() as u64) })
@@ -107,6 +122,7 @@ pub fn light_sleep(duration: Duration) {
     }
 }
 
+/// Powers the chip down until the timer fires. The next wake starts again from `main`.
 pub fn deep_sleep(duration: Duration) {
     unsafe {
         info!("Entering deep sleep for {} seconds", duration.as_secs());
@@ -115,9 +131,11 @@ pub fn deep_sleep(duration: Duration) {
     }
 }
 
+/// Sets the clock over SNTP if it is due, see `sys_time::needs_sync`. A failure is only
+/// logged, and tried again next wake.
 fn update_time() {
     if sys_time::needs_sync() {
-        match sys_time::sync_time(Duration::from_secs(5)) {
+        match sys_time::sync_time(Duration::from_secs(3)) {
             Ok(_) => {
                 info!("Time synchronized successfully");
                 sys_time::mark_synced(); // only on success, so a failure is retried
@@ -127,6 +145,8 @@ fn update_time() {
     }
 }
 
+/// Turns the hostname into the node's short numeric ID, used in MQTT topics and as the
+/// zone's ID on the Pi. The same board always gets the same one.
 fn hash_to_9_digit(input: &str) -> u32 {
     let mut hash = xxh3::Xxh3::new();
     hash.update(input.as_bytes());

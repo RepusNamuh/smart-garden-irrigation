@@ -11,10 +11,10 @@ const TZ: &CStr = c"AEST-10AEDT,M10.1.0,M4.1.0/3";
 static LAST_SYNC: AtomicU32 = AtomicU32::new(0);
 
 #[unsafe(link_section = ".rtc.data")]
-static DRIFT_VALUES: [u32; 20] = [0; 20];
+static _DRIFT_VALUES: [u32; 20] = [0; 20];
 
-const RESYNC_SECS: u64 = 6 * 60 * 60;
-const MAX_DRIFT_PER_HOUR: u64 = 3 * 60; // in seconds
+const RESYNC_SECS: u64 = 3 * 60 * 60;
+const _MAX_DRIFT_PER_HOUR: u64 = 3 * 60; // in seconds
 
 /// Call on every boot, including wake from deep sleep.
 /// The TZ variable lives in normal RAM, so deep sleep wipes it.
@@ -25,6 +25,7 @@ pub fn init_timezone() {
     }
 }
 
+/// The date and time now in the garden's time zone, which schedules are written in.
 pub fn local_time() -> sys::tm {
     let now = unix_now() as sys::time_t;
     let mut tm: sys::tm = unsafe { core::mem::zeroed() };
@@ -33,6 +34,8 @@ pub fn local_time() -> sys::tm {
 }
 
 
+/// Seconds since 1970 by our own clock. It is kept through deep sleep, and drifts until
+/// the next sync.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -40,7 +43,8 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Needs Wi-Fi to be connected.
+/// Sets the clock from an SNTP server, giving up after `timeout`. Needs Wi-Fi to be
+/// connected.
 pub fn sync_time(timeout: Duration) -> anyhow::Result<()> {
     let sntp = EspSntp::new_default()?;
     let start = Instant::now();
@@ -53,16 +57,14 @@ pub fn sync_time(timeout: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn potential_drift(sleep_time_s: u64) -> u64 {
-    // Multiply first: 180 / 3600 is 0 in integer maths.
-    sleep_time_s * MAX_DRIFT_PER_HOUR / 3600
-}
-
+/// Whether the clock was never set, or so long ago (RESYNC_SECS) that it has drifted too
+/// far. Wi-Fi also uses it to decide when to look for the strongest access point again.
 pub fn needs_sync() -> bool {
     let last = LAST_SYNC.load(Ordering::Relaxed) as u64;
     last == 0 || unix_now().saturating_sub(last) > RESYNC_SECS
 }
 
+/// Notes that the clock was just set, see `needs_sync`.
 pub fn mark_synced() {
     LAST_SYNC.store(unix_now() as u32, Ordering::Relaxed);
 }

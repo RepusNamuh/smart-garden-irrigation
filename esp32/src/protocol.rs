@@ -9,7 +9,7 @@ Topics have the format
 	* id is the unique identifier of the ESP32, so each one has its own queues
 
 Pi -> ESP32
-	/esp32/<id>/settings   (retained) the watering schedules, see watering.rs
+	/esp32/<id>/settings   the watering schedules, see watering.rs. Sent on every /new
 	/esp32/<id>/cmd        one of
 		{"wait": {"duration": <seconds>, "reason": "<text>"}}
 		{"run": {"type": "scheduled run"}}
@@ -17,14 +17,18 @@ Pi -> ESP32
 		"stop"
 		"cancel"    skip the next scheduled run
 		"sleep"
+		"done"      first boot setup is finished
 
 ESP32 -> Pi
 	/new/<id>              "<id>", on every connect, so the Pi can subscribe to this ESP32
 	/pi/<id>/settings      {"version": <number>}, after settings are applied
 	/pi/<id>/status        one of
+		{"wait": "setup"}          first boot, nothing is due, waiting for "done"
 		{"wait": "any"}
 		{"wait": "scheduled run"}
 		{"wait": "wake for <reason>"}
+		{"in-progress": <seconds>}   the valve has just opened
+		{"watering": <seconds left>} checking in during a run
 		"done"
 */
 
@@ -39,6 +43,7 @@ pub enum Command {
 	Stop,
 	Cancel,
 	Sleep,
+	Done,
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -47,13 +52,14 @@ pub enum RunRequest {
 	#[serde(rename = "scheduled run")]
 	Scheduled,
 	#[serde(rename = "on demand")]
-	OnDemand { duration: u64 },
+	OnDemand { duration: u32 },
 }
 
 impl Command {
+	/// Reads a cmd message from the Pi, see the list at the top of this file.
 	pub fn parse(payload: &[u8]) -> serde_json::Result<Self> {
 		let value: Value = serde_json::from_slice(payload)?;
-		// Stop, cancel and sleep carry no data, so both "stop" and {"stop": <anything>} are accepted.
+		// Stop, cancel, sleep and done carry no data, so both "stop" and {"stop": <anything>} are accepted.
 		if value == "stop" || value.get("stop").is_some() {
 			return Ok(Self::Stop);
 		}
@@ -63,6 +69,9 @@ impl Command {
 		if value == "sleep" || value.get("sleep").is_some() {
 			return Ok(Self::Sleep);
 		}
+		if value == "done" || value.get("done").is_some() {
+			return Ok(Self::Done);
+		}
 		serde_json::from_value(value)
 	}
 }
@@ -71,9 +80,14 @@ impl Command {
 #[serde(rename_all = "lowercase")]
 pub enum Status<'a> {
 	Wait(&'a str),
+	#[serde(rename = "in-progress")]
+	InProgress(u32),
+	Watering(u32),
 	Done,
 }
 
+/// Like WAIT_ANY, but still in first boot setup.
+pub const WAIT_SETUP: &str = "setup";
 /// Nothing is due soon, the Pi can send anything.
 pub const WAIT_ANY: &str = "any";
 /// A schedule is close, we are waiting for the Pi's go-ahead.

@@ -39,11 +39,11 @@ struct SchedulePayload {
 #[derive(Deserialize, Debug)]
 struct Payload {
 	version: u32,
-	max_run_s: u32,
 	schedules: Vec<SchedulePayload>,
 }
 
 impl Into<Schedule> for SchedulePayload {
+	/// Turns a schedule as the Pi sends it into the form we keep. A new one has no wait yet.
 	fn into(self) -> Schedule {
 		Schedule {
 			start_time: self.start,
@@ -60,7 +60,6 @@ impl Into<Schedule> for SchedulePayload {
 /// the time will start at 000000 and will be incremented by 1 seconds for each entry.
 pub struct Timer {
 	schedules: Vec<Schedule>,
-	max_duration: Option<u32>,
 	/// Set start times (unix seconds) of occurrences already run, skipped or cancelled.
 	handled: Vec<u32>,
 	/// Version of the settings in use.
@@ -73,48 +72,43 @@ const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
 const SAME_OCCURRENCE_S: i64 = 60;
 /// Limit on `handled`, so it always fits in NVS.
 const MAX_HANDLED: usize = 32;
-const NVS_KEY: &str = "schedules";
+// Change the key when the layout of Timer changes, old data could be misread.
+const NVS_KEY: &str = "timer_v3";
 const NVS_BUF_LEN: usize = 512;
-/// Longest run allowed before any settings have set a limit.
-const DEFAULT_MAX_RUN_S: u32 = 60 * 60;
 
 impl Timer {
+	/// An empty timer: no schedules, nothing handled, no settings version.
 	pub fn new() -> Self {
 		Self {
 			schedules: Vec::new(),
-			max_duration: None,
 			handled: Vec::new(),
 			version: None,
 		}
 	}
 
+	/// Whether there is anything to water on a schedule.
 	pub fn has_schedules(&self) -> bool {
 		!self.schedules.is_empty()
 	}
 
+	/// The version of the Pi's settings in use, None before the first ones arrive.
 	pub fn version(&self) -> Option<u32> {
 		self.version
 	}
 
-	/// Limits a requested run to the maximum duration.
-	pub fn cap_duration(&self, seconds: u64) -> u32 {
-		let max = self.max_duration.unwrap_or(DEFAULT_MAX_RUN_S);
-		seconds.min(max.into()) as u32
-	}
-
-	/// Update the timer with new schedules and maximum duration.
-	/// Returns the version of the settings.
+	/// Replaces the schedules with those in the Pi's settings message and returns its
+	/// version. Learned waits are kept only if we already have that version: a new one means
+	/// some zone changed, so they are forgotten. A message which can't be read changes
+	/// nothing.
 	pub fn renew_schedules(&mut self, payload: Vec<u8>) -> anyhow::Result<u32> {
 		let settings: Payload = serde_json::from_slice(&payload)?;
 		let version = settings.version;
-		let max_duration = settings.max_run_s;
 		let unchanged = self.version == Some(version);
 		let mut schedules: Vec<Schedule> = settings
 			.schedules
 			.into_iter()
 			.map(|s| {
 				let mut new: Schedule = s.into();
-				new.duration = new.duration.min(max_duration);
 				// The same version is re-sent on every connect: only a new one clears the waits.
 				if let Some(old) = self.find(&new).filter(|_| unchanged) {
 					new.waiting_time = old.waiting_time;
@@ -123,7 +117,6 @@ impl Timer {
 			})
 			.collect();
 
-		self.max_duration = Some(max_duration);
 		self.version = Some(version);
 		schedules.sort_by(|a, b| a.start_time.cmp(&b.start_time));
 		self.schedules = schedules;
@@ -139,6 +132,8 @@ impl Timer {
 			.copied()
 	}
 
+	/// Remembers how long after its set time the Pi let this schedule start, so that without
+	/// the Pi we wait as long and stay out of other zones' way.
 	pub fn record_wait(&mut self, wanted: &Schedule, waited: u32) {
 		for s in &mut self.schedules {
 			if s.start_time == wanted.start_time && s.day_mask == wanted.day_mask {
@@ -147,7 +142,8 @@ impl Timer {
 		}
 	}
 
-	/// Never pick the occurrence set to start at `start` again.
+	/// Never picks the occurrence set to start at `start` again: it has been run, skipped or
+	/// cancelled. Entries over a day old are dropped.
 	pub fn mark_handled(&mut self, start: i64) {
 		// Ones long past can't be picked anyway.
 		let oldest = sys_time::unix_now() as i64 - SECONDS_PER_DAY;
@@ -158,6 +154,7 @@ impl Timer {
 		self.handled.push(start as u32);
 	}
 
+	/// Whether the occurrence set to start at `start` is already dealt with.
 	fn is_handled(&self, start: i64) -> bool {
 		self.handled
 			.iter()
@@ -210,6 +207,8 @@ impl Timer {
 		Ok(())
 	}
 
+	/// Loads what `save` wrote. Returns false, leaving the timer as it was, if there is
+	/// nothing usable.
 	pub fn restore_schedules(&mut self, nvs: &EspNvs<NvsDefault>) -> bool {
 		let mut buf = [0u8; NVS_BUF_LEN];
 		let data = match nvs.get_blob(NVS_KEY, &mut buf) {
@@ -246,6 +245,8 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
+	/// Opens the valve for `duration`. The run only keeps time: whoever holds it drops it
+	/// once `remaining` is zero.
 	pub fn start(duration: Duration) -> Self {
 		_start();
 		let started_at = Instant::now();
@@ -264,15 +265,19 @@ impl ActiveRun {
 }
 
 impl Drop for ActiveRun {
+	/// Closes the valve, so it can't be left open by forgetting to.
 	fn drop(&mut self) {
 		_stop();
 	}
 }
 
+/// Opens the valve. TODO: not written yet, no hardware is driven.
 pub fn _start() {
 
 }
 
+/// Closes the valve. Must be safe to call when it is already closed, as every boot does.
+/// TODO: not written yet.
 pub fn _stop() {
 
 }

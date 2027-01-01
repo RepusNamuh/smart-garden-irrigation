@@ -1,14 +1,11 @@
 use std::ffi::CStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
-use std::sync::atomic::{AtomicU32, Ordering, AtomicBool};
+use std::sync::atomic::{AtomicU32, Ordering};
 use esp_idf_svc::sys;
 
 // UTC+10 standard, UTC+11 daylight saving (first Sun Oct to first Sun Apr)
 const TZ: &CStr = c"AEST-10AEDT,M10.1.0,M4.1.0/3";
-
-#[unsafe(link_section = ".rtc.data")]
-static INIT_TIMEZONE: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(link_section = ".rtc.data")]
 static LAST_SYNC: AtomicU32 = AtomicU32::new(0);
@@ -20,11 +17,8 @@ const RESYNC_SECS: u64 = 6 * 60 * 60;
 const MAX_DRIFT_PER_HOUR: u64 = 3 * 60; // in seconds
 
 /// Call on every boot, including wake from deep sleep.
+/// The TZ variable lives in normal RAM, so deep sleep wipes it.
 pub fn init_timezone() {
-	if INIT_TIMEZONE.load(Ordering::Relaxed) {
-		return;
-	}
-	INIT_TIMEZONE.store(true, Ordering::Relaxed);
     unsafe {
         sys::setenv(c"TZ".as_ptr(), TZ.as_ptr(), 1);
         sys::tzset();
@@ -39,7 +33,7 @@ pub fn local_time() -> sys::tm {
 }
 
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -60,8 +54,8 @@ pub fn sync_time(timeout: Duration) -> anyhow::Result<()> {
 }
 
 pub fn potential_drift(sleep_time_s: u64) -> u64 {
-    let drift_per_sec = MAX_DRIFT_PER_HOUR / 3600;
-    sleep_time_s * drift_per_sec
+    // Multiply first: 180 / 3600 is 0 in integer maths.
+    sleep_time_s * MAX_DRIFT_PER_HOUR / 3600
 }
 
 pub fn needs_sync() -> bool {

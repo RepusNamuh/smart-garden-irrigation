@@ -42,11 +42,24 @@ static AP_CHANNEL: AtomicU8 = AtomicU8::new(0);
 #[unsafe(link_section = ".rtc.data")]
 static AP_BSSID: [AtomicU8; 6] = [const { AtomicU8::new(0) }; 6];
 
-pub fn set_up(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: &EspDefaultNvsPartition) -> anyhow::Result<BlockingWifi<EspWifi<'static>>> {
+pub fn set_up(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: Option<&EspDefaultNvsPartition>) -> anyhow::Result<BlockingWifi<EspWifi<'static>>> {
     let wifi = configure_wifi(hostname, sys_loop, nvs)?;
     let mut wifi = BlockingWifi::wrap(wifi, sys_loop.clone())?;
     connect_wifi(&mut wifi)?;
     Ok(wifi)
+}
+
+/// Turns the radio off, for light sleep.
+pub fn suspend(wifi: &mut BlockingWifi<EspWifi<'static>>) {
+    let _ = wifi.disconnect();
+    if let Err(e) = wifi.stop() {
+        log::warn!("Failed to stop wifi: {e}");
+    }
+}
+
+/// Connects again after `suspend`.
+pub fn resume(wifi: &mut BlockingWifi<EspWifi<'static>>) -> anyhow::Result<()> {
+    connect_wifi(wifi)
 }
 
 fn client_config(use_cache: bool) -> WifiConfig {
@@ -77,9 +90,9 @@ fn save_ap() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn configure_wifi(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: &EspDefaultNvsPartition) -> anyhow::Result<EspWifi<'static>> {
+fn configure_wifi(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: Option<&EspDefaultNvsPartition>) -> anyhow::Result<EspWifi<'static>> {
     let peripherals = Peripherals::take().expect("Failed to take peripherals");
-    let wifi = WifiDriver::new(peripherals.modem, sys_loop.clone(), Some(nvs.clone()))?;
+    let wifi = WifiDriver::new(peripherals.modem, sys_loop.clone(), nvs.cloned())?;;
 
     let mut wifi = EspWifi::wrap_all(
         wifi,

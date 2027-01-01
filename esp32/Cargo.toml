@@ -27,6 +27,7 @@ anyhow = "1.0.105"
 xxhash-rust = {version = "0.8", features = ["xxh3"]}
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+postcard = { version = "1.0", features = ["use-std"] }
 
 [build-dependencies]
 embuild = "0.33.7"

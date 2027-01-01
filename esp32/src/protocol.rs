@@ -15,6 +15,7 @@ Pi -> ESP32
 		{"run": {"type": "scheduled run"}}
 		{"run": {"type": "on demand", "duration": <seconds>}}
 		"stop"
+		"cancel"    skip the next scheduled run
 		"sleep"
 
 ESP32 -> Pi
@@ -36,6 +37,7 @@ pub enum Command {
 	Wait { duration: u64, reason: String },
 	Run(RunRequest),
 	Stop,
+	Cancel,
 	Sleep,
 }
 
@@ -51,9 +53,12 @@ pub enum RunRequest {
 impl Command {
 	pub fn parse(payload: &[u8]) -> serde_json::Result<Self> {
 		let value: Value = serde_json::from_slice(payload)?;
-		// Stop and sleep carry no data, so both "stop" and {"stop": <anything>} are accepted.
+		// Stop, cancel and sleep carry no data, so both "stop" and {"stop": <anything>} are accepted.
 		if value == "stop" || value.get("stop").is_some() {
 			return Ok(Self::Stop);
+		}
+		if value == "cancel" || value.get("cancel").is_some() {
+			return Ok(Self::Cancel);
 		}
 		if value == "sleep" || value.get("sleep").is_some() {
 			return Ok(Self::Sleep);

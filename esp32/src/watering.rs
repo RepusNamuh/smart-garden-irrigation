@@ -61,10 +61,18 @@ impl Into<Schedule> for SchedulePayload {
 pub struct Timer {
 	schedules: Vec<Schedule>,
 	max_duration: Option<u32>,
+	/// Set start times (unix seconds) of occurrences already run, skipped or cancelled.
+	handled: Vec<u32>,
+	/// Version of the settings in use.
+	version: Option<u32>,
 }
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
+/// Set times this close are the same occurrence (allows for clock corrections).
+const SAME_OCCURRENCE_S: i64 = 60;
+/// Limit on `handled`, so it always fits in NVS.
+const MAX_HANDLED: usize = 32;
 const NVS_KEY: &str = "schedules";
 const NVS_BUF_LEN: usize = 512;
 /// Longest run allowed before any settings have set a limit.
@@ -75,11 +83,17 @@ impl Timer {
 		Self {
 			schedules: Vec::new(),
 			max_duration: None,
+			handled: Vec::new(),
+			version: None,
 		}
 	}
 
 	pub fn has_schedules(&self) -> bool {
 		!self.schedules.is_empty()
+	}
+
+	pub fn version(&self) -> Option<u32> {
+		self.version
 	}
 
 	/// Limits a requested run to the maximum duration.
@@ -94,14 +108,15 @@ impl Timer {
 		let settings: Payload = serde_json::from_slice(&payload)?;
 		let version = settings.version;
 		let max_duration = settings.max_run_s;
+		let unchanged = self.version == Some(version);
 		let mut schedules: Vec<Schedule> = settings
 			.schedules
 			.into_iter()
 			.map(|s| {
 				let mut new: Schedule = s.into();
 				new.duration = new.duration.min(max_duration);
-				// Settings are re-sent on every connect, so keep the wait we already learned.
-				if let Some(old) = self.find(&new) {
+				// The same version is re-sent on every connect: only a new one clears the waits.
+				if let Some(old) = self.find(&new).filter(|_| unchanged) {
 					new.waiting_time = old.waiting_time;
 				}
 				new
@@ -109,6 +124,7 @@ impl Timer {
 			.collect();
 
 		self.max_duration = Some(max_duration);
+		self.version = Some(version);
 		schedules.sort_by(|a, b| a.start_time.cmp(&b.start_time));
 		self.schedules = schedules;
 		info!("Updated watering schedules: {:?}", self.schedules);
@@ -131,12 +147,28 @@ impl Timer {
 		}
 	}
 
-	/// The next schedule not yet run, and the seconds until we should act on it
+	/// Never pick the occurrence set to start at `start` again.
+	pub fn mark_handled(&mut self, start: i64) {
+		// Ones long past can't be picked anyway.
+		let oldest = sys_time::unix_now() as i64 - SECONDS_PER_DAY;
+		self.handled.retain(|&h| i64::from(h) > oldest);
+		if self.handled.len() >= MAX_HANDLED {
+			self.handled.remove(0);
+		}
+		self.handled.push(start as u32);
+	}
+
+	fn is_handled(&self, start: i64) -> bool {
+		self.handled
+			.iter()
+			.any(|&h| (i64::from(h) - start).abs() <= SAME_OCCURRENCE_S)
+	}
+
+	/// The next schedule not yet handled, and the seconds until we should act on it
 	/// (start_time + waiting_time). Zero or negative means it is due.
-	/// `last_run` is the scheduled start (unix seconds, without the wait) of the last one run.
 	/// A schedule that became due less than `late_grace` seconds ago still counts.
 	/// Returns None if there are no schedules or the clock was never set.
-	pub fn next_schedule(&self, last_run: i64, late_grace: i64) -> Option<(Schedule, i64)> {
+	pub fn next_schedule(&self, late_grace: i64) -> Option<(Schedule, i64)> {
 		let t = sys_time::local_time();
 		// tm_year counts from 1900. Before 2025 means the clock was never synced.
 		if t.tm_year < 125 {
@@ -161,9 +193,8 @@ impl Timer {
 				if starts_in >= SECONDS_PER_WEEK - late_grace {
 					starts_in -= SECONDS_PER_WEEK; // only just passed
 				}
-				// Already run? Compare without the wait, because the wait changes after a run.
-				// (60 s slack for clock corrections.)
-				if now + starts_in - wait <= last_run + 60 {
+				// Compare without the wait, which varies.
+				while self.is_handled(now + starts_in - wait) {
 					starts_in += SECONDS_PER_WEEK;
 				}
 				(s, starts_in)
@@ -208,13 +239,22 @@ impl Timer {
 
 /// A run in progress. The valve is open while this exists and closes when it is dropped.
 pub struct ActiveRun {
+	started_at: Instant,
 	ends_at: Instant,
+	/// Its finish time has been saved as the last watering.
+	pub recorded: bool,
 }
 
 impl ActiveRun {
 	pub fn start(duration: Duration) -> Self {
 		_start();
-		Self { ends_at: Instant::now() + duration }
+		let started_at = Instant::now();
+		Self { started_at, ends_at: started_at + duration, recorded: false }
+	}
+
+	/// How long the valve has been open.
+	pub fn elapsed(&self) -> Duration {
+		self.started_at.elapsed()
 	}
 
 	/// Zero once the run is over.

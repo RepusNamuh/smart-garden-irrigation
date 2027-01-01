@@ -92,7 +92,7 @@ fn save_ap() -> anyhow::Result<()> {
 
 fn configure_wifi(hostname: &str, sys_loop: &EspSystemEventLoop, nvs: Option<&EspDefaultNvsPartition>) -> anyhow::Result<EspWifi<'static>> {
     let peripherals = Peripherals::take().expect("Failed to take peripherals");
-    let wifi = WifiDriver::new(peripherals.modem, sys_loop.clone(), nvs.cloned())?;;
+    let wifi = WifiDriver::new(peripherals.modem, sys_loop.clone(), nvs.cloned())?;
 
     let mut wifi = EspWifi::wrap_all(
         wifi,

@@ -41,16 +41,24 @@ const LONG_SLEEP_S: i64 = 6 * 60 * 60;
 /// Connected but no go-ahead this long after our expected turn: water anyway.
 /// Must be longer than the longest queue of zones.
 const MAX_PI_WAIT_S: i64 = 60 * 60;
+/// A scheduled run is skipped if it would start less than this after the last watering.
+const MIN_GAP_S: i64 = 3 * 60 * 60;
+// TODO: placeholder, tune this.
+/// A run shorter than this is too little water to count towards MIN_GAP_S.
+const MIN_COUNTED_RUN: Duration = Duration::from_secs(5 * 60);
 /// Sleep if no MQTT message arrives for this long (and there is nothing to do).
 const MQTT_IDLE: Duration = Duration::from_secs(3);
 /// With no stored schedule, how long to wait for the retained settings.
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the clock and the valve are checked.
-const TICK: Duration = Duration::from_millis(250);
+const TICK: Duration = Duration::from_millis(1000);
 
-/// Scheduled start (unix seconds) of the last schedule run, so it is not run twice.
+/// When the last counted watering finished (unix seconds). While one is in progress, when
+/// it is due to finish, in case a reset cuts it short.
 #[unsafe(link_section = ".rtc.data")]
-static LAST_JOB: AtomicU32 = AtomicU32::new(0);
+static LAST_WATERED: AtomicU32 = AtomicU32::new(0);
+/// NVS copy of LAST_WATERED: RTC memory is cleared by a reset or power loss.
+const NVS_LAST_WATERED: &str = "last_watered";
 
 /// A schedule which is due soon but not started.
 struct Pending {
@@ -78,7 +86,7 @@ pub struct Session<'a> {
 	pending: Option<Pending>,
 	/// The watering in progress.
 	run: Option<watering::ActiveRun>,
-	/// When to send the first "wait" status of this wake. None once it is dealt with.
+	/// When to send the next "wait" status. None once it is dealt with.
 	announce_at: Option<Instant>,
 	last_message: Instant,
 	offline: bool,
@@ -95,6 +103,7 @@ impl<'a> Session<'a> {
 		let mut timer = watering::Timer::new();
 		if let Some(nvs) = &nvs {
 			timer.restore_schedules(nvs);
+			restore_last_watered(nvs);
 		}
 		Self {
 			link: None,
@@ -206,6 +215,7 @@ impl<'a> Session<'a> {
 			Command::Run(RunRequest::Scheduled) => self.clear_scheduled(),
 			Command::Run(RunRequest::OnDemand { duration }) => self.run_on_demand(duration),
 			Command::Stop => self.stop(),
+			Command::Cancel => self.cancel_next(),
 			// Only "stop" may cut a run short.
 			Command::Sleep if self.run.is_some() => warn!("Ignoring sleep while watering"),
 			Command::Sleep => return Flow::Sleep,
@@ -254,21 +264,54 @@ impl<'a> Session<'a> {
 		}
 	}
 
-	/// Starts now, replacing any run in progress. A pending schedule waits until this ends.
+	/// Starts now, replacing any run in progress.
 	fn run_on_demand(&mut self, seconds: u64) {
 		let seconds = self.timer.cap_duration(seconds);
 		// Close the old run first: dropping it after the new one starts would shut the valve.
-		self.run = None;
+		self.end_run();
 		self.start_run(seconds);
 	}
 
 	fn stop(&mut self) {
-		self.run = None;
+		self.end_run();
 		watering::_stop(); // even if we think nothing is running
 		self.publish(Status::Done);
 	}
 
+	/// Skips the next scheduled run. A run in progress is not affected.
+	fn cancel_next(&mut self) {
+		let next = match &self.pending {
+			Some(pending) => Some(pending.start),
+			None => self
+				.next_schedule()
+				.map(|(schedule, starts_in)| set_start(&schedule, starts_in)),
+		};
+		let Some(start) = next else {
+			warn!("No scheduled run to cancel");
+			return;
+		};
+		info!("Cancelling the scheduled run set for {start}");
+		self.mark_handled(start);
+		// If we were waiting on it, tell the Pi where we are now.
+		if self.pending.take().is_some() {
+			self.announce_at = Some(Instant::now());
+		}
+	}
+
 	fn on_settings(&mut self, payload: Vec<u8>) {
+		// A run whose set time has passed but whose wait hasn't. Clearing the wait would
+		// make it look missed, so it has to be picked up first.
+		let queued = self
+			.next_schedule()
+			.map(|(schedule, starts_in)| Pending {
+				start: set_start(&schedule, starts_in),
+				schedule,
+				cleared: false,
+			})
+			.filter(|p| p.start <= unix_now());
+		let old_version = self.timer.version();
+		let had_pending = self.pending.is_some();
+
 		let version = match self.timer.renew_schedules(payload) {
 			Ok(version) => version,
 			Err(e) => {
@@ -281,19 +324,22 @@ impl<'a> Session<'a> {
 			link.publish_settings_version(version);
 		}
 
-		// Refresh the pending schedule, or drop it if it was removed.
-		let was_pending = self.pending.is_some();
-		self.pending = self.pending.take().and_then(|p| {
-			Some(Pending { schedule: self.timer.find(&p.schedule)?, ..p })
-		});
-		self.pick_pending();
-
-		if self.announce_at.is_some() {
-			self.announce_at = Some(Instant::now()); // no need to wait any longer
-		} else if !was_pending && self.pending.is_some() && self.run.is_none() {
-			// We already said "any", but the new settings have something close.
-			self.publish(Status::Wait(WAIT_SCHEDULED));
+		if old_version != Some(version) && self.pending.is_none() && queued.is_some() {
+			self.pending = queued;
+			self.announce_at = Some(Instant::now()); // ask for the go-ahead
 		}
+		// Refresh the pending schedule, or drop it if it was removed.
+		self.pending = self.pending.take().and_then(|p| {
+			let mut schedule = self.timer.find(&p.schedule)?;
+			// Only later occurrences lose the wait: this one still needs it for its fallback start.
+			schedule.waiting_time = p.schedule.waiting_time;
+			Some(Pending { schedule, ..p })
+		});
+		// Either no need to wait any longer, or the Pi must hear that we stopped waiting.
+		if self.announce_at.is_some() || (had_pending && self.pending.is_none()) {
+			self.announce_at = Some(Instant::now());
+		}
+		self.pick_pending();
 	}
 
 	fn resubscribe(&mut self) {
@@ -328,7 +374,7 @@ impl<'a> Session<'a> {
 	}
 
 	fn next_schedule(&self) -> Option<(watering::Schedule, i64)> {
-		self.timer.next_schedule(i64::from(LAST_JOB.load(Relaxed)), LATE_GRACE_S)
+		self.timer.next_schedule(LATE_GRACE_S)
 	}
 
 	/// Holds on to the next schedule once it is close.
@@ -340,10 +386,14 @@ impl<'a> Session<'a> {
 			.next_schedule()
 			.filter(|&(_, starts_in)| starts_in <= JOB_WINDOW_S)
 			.map(|(schedule, starts_in)| Pending {
-				start: unix_now() + starts_in - i64::from(schedule.waiting_time),
+				start: set_start(&schedule, starts_in),
 				schedule,
 				cleared: false,
 			});
+		// Ask the Pi about it, if we are not already about to.
+		if self.pending.is_some() && self.announce_at.is_none() {
+			self.announce_at = Some(Instant::now());
+		}
 	}
 
 	/// Starts the pending schedule on the Pi's go-ahead, or on our own if that never comes.
@@ -358,11 +408,18 @@ impl<'a> Session<'a> {
 		if !pending.cleared && overdue < extra {
 			return;
 		}
-		let seconds = pending.schedule.duration;
-		// Mark first, so it is never started twice.
-		LAST_JOB.store(pending.start as u32, Relaxed);
+		let (start, seconds) = (pending.start, pending.schedule.duration);
+		// Mark as done if the next schedule is within MIN_GAP_S of the last watering.
+		let too_soon = unix_now().max(start) < i64::from(LAST_WATERED.load(Relaxed)) + MIN_GAP_S;
+		// Mark first, so it is never started twice, even if a reset cuts this run short.
+		self.mark_handled(start);
 		self.pending = None;
-		self.start_run(seconds);
+		if too_soon {
+			info!("Skipping the scheduled run, watered recently");
+			self.publish(Status::Done);
+		} else {
+			self.start_run(seconds);
+		}
 	}
 
 	fn start_run(&mut self, seconds: u32) {
@@ -371,10 +428,52 @@ impl<'a> Session<'a> {
 	}
 
 	fn finish_run(&mut self) {
+		self.record_if_counted();
 		if self.run.as_ref().is_some_and(|run| run.remaining().is_zero()) {
-			self.run = None; // closes the valve
+			self.end_run();
 			info!("Watering done");
 			self.publish(Status::Done);
+		}
+	}
+
+	/// Once a run is long enough to count, saves when it is due to finish.
+	fn record_if_counted(&mut self) {
+		let Some(run) = &mut self.run else { return };
+		if run.recorded || run.elapsed() < MIN_COUNTED_RUN {
+			return;
+		}
+		run.recorded = true;
+		let ends = unix_now() + run.remaining().as_secs() as i64;
+		self.save_last_watered(ends);
+	}
+
+	/// Closes the valve, if anything was running, and records when if the run counts.
+	fn end_run(&mut self) {
+		let Some(run) = self.run.take() else { return };
+		let counted = run.elapsed() >= MIN_COUNTED_RUN;
+		drop(run); // closes the valve
+		if counted {
+			self.save_last_watered(unix_now());
+		}
+		// A schedule may still be waiting for the Pi's go-ahead: ask again.
+		if self.pending.is_some() {
+			self.announce_at = Some(Instant::now());
+		}
+	}
+
+	/// This occurrence has been run, skipped or cancelled: never pick it again.
+	fn mark_handled(&mut self, start: i64) {
+		self.timer.mark_handled(start);
+		self.save_schedules();
+	}
+
+	fn save_last_watered(&mut self, time: i64) {
+		let time = time as u32;
+		LAST_WATERED.store(time, Relaxed);
+		if let Some(nvs) = &mut self.nvs {
+			if let Err(e) = nvs.set_u32(NVS_LAST_WATERED, time) {
+				warn!("Failed to save the last watering time: {e:?}");
+			}
 		}
 	}
 
@@ -385,6 +484,21 @@ impl<'a> Session<'a> {
 			}
 		}
 	}
+}
+
+fn restore_last_watered(nvs: &EspNvs<NvsDefault>) {
+	match nvs.get_u32(NVS_LAST_WATERED) {
+		Ok(Some(time)) => {
+			LAST_WATERED.fetch_max(time, Relaxed);
+		}
+		Ok(None) => {}
+		Err(e) => warn!("Failed to read the last watering time: {e:?}"),
+	}
+}
+
+/// When a schedule is set to start (unix seconds, without the wait).
+fn set_start(schedule: &watering::Schedule, starts_in: i64) -> i64 {
+	unix_now() + starts_in - i64::from(schedule.waiting_time)
 }
 
 fn unix_now() -> i64 {

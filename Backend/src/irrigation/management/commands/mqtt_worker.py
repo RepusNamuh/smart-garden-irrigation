@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -16,59 +17,75 @@ from irrigation.models import Zone
 log = logging.getLogger("mqtt_worker")
 
 ROOT = "/"  # set to "" if you drop the leading slash on the ESP32
-RETAIN = {"cmd": False, "settings": True}
+# The database is used from both the network thread and the housekeeping loop
+LOCK = threading.Lock()
 
 
-def send(client: mqtt.Client, device_id: str, kind: str, payload: dict[str, Any]) -> None:
+def send(client: mqtt.Client, device_id: str, kind: str, payload: Any) -> None:
+    """Publish one message to a node."""
+    # Never retained: settings are re-sent on every /new, commands are only for now
     topic = f"{ROOT}esp32/{device_id}/{kind}"
-    client.publish(topic, json.dumps(payload), qos=1, retain=RETAIN[kind])
+    client.publish(topic, json.dumps(payload), qos=1, retain=False)
     log.info("-> %s %s", topic, payload)
 
 
-def sync_settings(client: mqtt.Client, zone: Zone, force: bool = False) -> None:
-    message = services.settings_update(zone, force)
-    if message:
-        send(client, zone.device_id, "settings", message)
+def send_settings(client: mqtt.Client, zone: Zone) -> None:
+    """Send a node its schedules."""
+    send(client, zone.device_id, "settings", services.settings_message(zone))
 
 
 def handle_message(client: mqtt.Client, msg: mqtt.MQTTMessage) -> None:
+    """Pass a message from a node to services, and send back what it should do next."""
     parts = msg.topic.strip("/").split("/")
+    # Anything retained is old news: never act on it
+    if msg.retain:
+        return
 
     if len(parts) == 2 and parts[0] == "new":
-        sync_settings(client, services.seen(parts[1]), force=True)  # acts as the ACK
+        # Also sent on a reconnect mid-run, so only settings belong here
+        zone = services.seen(parts[1])
+        updated = services.sync_settings()
+        for other in updated:
+            send_settings(client, other)
+        if zone not in updated:
+            zone.refresh_from_db()
+            send_settings(client, zone)
         return
 
     if len(parts) != 3 or parts[0] != "pi":
         return
     _, device_id, kind = parts
-
-    # A retained status is old news: never act on it
-    if kind == "state" and msg.retain:
-        return
-
     data = json.loads(msg.payload)
-    zone = services.seen(device_id, data.get("battery_v"))
+    zone = services.seen(device_id)
 
     if kind == "settings":
         version = data.get("version")
         if version is None:
             log.warning("Settings message without version: %s", data)
             return
-        services.ack_settings(zone, data["version"])
+        services.ack_settings(zone, version)
         return
-    if kind != "state":
+    if kind != "status":
         return
-    status = data["status"]
-    if status == "in-progress":
-        services.report_in_progress(zone, data.get("run_id"))
-    elif status == "sleeping":
+
+    # The node sleeps soon after going quiet, so answer now
+    commands = []
+    if data == "done":
+        services.report_done(zone)
+    elif "in-progress" in data:
+        services.report_in_progress(zone, data["in-progress"])
+        commands = services.held_commands(zone)
+    elif "watering" in data:
+        commands = services.report_watering(zone, data["watering"])
+    elif "wait" in data:
         services.report_idle(zone)
-    elif status in ("WAIT", "done"):
-        if status == "done":
-            services.report_done(zone, data.get("run_id"))
+        if data["wait"] == "setup":
+            commands = services.reply_in_setup(zone)
         else:
-            services.report_idle(zone)
-        send(client, device_id, "cmd", services.next_command(zone))
+            scheduled = data["wait"] in ("scheduled run", "wake for scheduled run")
+            commands = services.reply(zone, scheduled)
+    for command in commands:
+        send(client, device_id, "cmd", command)
 
 
 def on_connect(
@@ -78,6 +95,7 @@ def on_connect(
     reason_code: ReasonCode,
     properties: Properties | None,
 ) -> None:
+    """Subscribe to the nodes' topics, again after every reconnect."""
     if reason_code.is_failure:
         log.error("Broker refused connection: %s", reason_code)
         return
@@ -86,21 +104,36 @@ def on_connect(
 
 
 def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
+    """paho's callback: handle one message, logging errors rather than raising them."""
     log.info("<- %s %s", msg.topic, msg.payload)
-    close_old_connections()
     try:
-        handle_message(client, msg)
+        with LOCK:
+            close_old_connections()
+            handle_message(client, msg)
     except Exception:  # one bad message must not kill the worker
         log.exception("Could not handle message on %s", msg.topic)
+
+
+def housekeeping(client: mqtt.Client) -> None:
+    """The periodic work: give up on dead runs and send changed settings.
+
+    This is how edits made in the admin reach the nodes.
+    """
+    services.expire_runs()
+    if not client.is_connected():
+        return
+    for zone in services.sync_settings():
+        send_settings(client, zone)
 
 
 class Command(BaseCommand):
     help = "Bridge between the MQTT broker and the database"
 
     def handle(self, *args: Any, **options: Any) -> None:
+        """Connect to the broker and bridge messages until interrupted."""
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="pi-backend", clean_session=False)
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="pi-backend", clean_session=True)
         client.username_pw_set(os.environ["MQTT_USERNAME"], os.environ["MQTT_PASSWORD"])
         client.on_connect = on_connect
         client.on_message = on_message
@@ -113,16 +146,12 @@ class Command(BaseCommand):
         try:
             while True:  # housekeeping, including edits made in admin/API
                 time.sleep(5)
-                close_old_connections()
                 try:
-                    services.expire_runs()
-                    if client.is_connected():
-                        for zone in Zone.objects.all():
-                            continue
-                            # sync_settings(client, zone)
-                except Exception as e:
+                    with LOCK:
+                        close_old_connections()
+                        housekeeping(client)
+                except Exception:
                     log.exception("Housekeeping failed")
-                    log.error("Housekeeping failed: %s", e)
         except KeyboardInterrupt:
             pass
         finally:
